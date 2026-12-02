@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BLOOMVALE — Garden Days</title>
+<style>
+  html,body{margin:0;padding:0;background:#1d2b1a;}
+  canvas{display:block;margin:0 auto;background:#7ec850;}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+"use strict";
+// BLOOMVALE — Garden Days. Original gardening game, single file, no deps.
+// Keyboard: 1-4 select seed, W watering can, H harvest basket, Enter start,
+// Space next day, R restart. Mouse: click tools / plots.
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 1280, H = 720;
+
+const CROPS = {
+  carrot:    { name: "Carrot",    cost: 2, sell: 6,  stages: 3, grow: 36, leaf: "#3fae4a", fruit: "#ff7f2a" },
+  tomato:    { name: "Tomato",    cost: 3, sell: 9,  stages: 4, grow: 44, leaf: "#2f9e3e", fruit: "#e23b2e" },
+  pumpkin:   { name: "Pumpkin",   cost: 5, sell: 15, stages: 4, grow: 64, leaf: "#2f9e3e", fruit: "#ff8c1a" },
+  sunflower: { name: "Sunflower", cost: 4, sell: 12, stages: 3, grow: 36, leaf: "#3fae4a", fruit: "#ffd21f" },
+};
+const CROP_KEYS = ["carrot", "tomato", "pumpkin", "sunflower"];
+const SEASONS = [
+  { name: "Spring", color: "#7ed957", mult: 1.2 },
+  { name: "Summer", color: "#ffd21f", mult: 1.0 },
+  { name: "Autumn", color: "#ff8c1a", mult: 0.9 },
+  { name: "Winter", color: "#7fc4e8", mult: 0.7 },
+];
+const DAY_LEN = 15; // seconds per day
+const PLOT_W = 132, PLOT_H = 112, PLOT_GAP = 18;
+const PLOT_X0 = 56, PLOT_Y0 = 104;
+const COLS = 4, ROWS = 3;
+
+function makePlots() {
+  const plots = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    plots.push({ x: PLOT_X0 + c * (PLOT_W + PLOT_GAP), y: PLOT_Y0 + r * (PLOT_H + PLOT_GAP),
+      crop: null, progress: 0, watered: false, waterT: 0 });
+  }
+  return plots;
+}
+
+const G = {
+  screen: "title", // title | playing | win
+  time: 0, day: 1, dayT: 0,
+  coins: 20, harvest: 0, planted: 0, wateredCount: 0,
+  tool: "seed-carrot",
+  seeds: { carrot: 5, tomato: 3, pumpkin: 2, sunflower: 3 },
+  harvested: { carrot: 0, tomato: 0, pumpkin: 0, sunflower: 0 },
+  plots: makePlots(),
+  mouse: { x: 640, y: 360 },
+  msg: "Welcome to Bloomvale! Plant seeds, water them, harvest!",
+  msgT: 0,
+  best: 0,
+};
+try { G.best = parseInt(localStorage.getItem("bloomvale_best") || "0", 10) || 0; } catch (e) {}
+
+function seasonIdx() { return Math.floor((G.day - 1) / 3) % 4; }
+function season() { return SEASONS[seasonIdx()]; }
+function dayInSeason() { return ((G.day - 1) % 3) + 1; }
+function setMsg(s) { G.msg = s; G.msgT = 4; }
+
+function reset() {
+  G.screen = "playing"; G.time = 0; G.day = 1; G.dayT = 0;
+  G.coins = 20; G.harvest = 0; G.planted = 0; G.wateredCount = 0;
+  G.tool = "seed-carrot";
+  G.seeds = { carrot: 5, tomato: 3, pumpkin: 2, sunflower: 3 };
+  G.harvested = { carrot: 0, tomato: 0, pumpkin: 0, sunflower: 0 };
+  G.plots = makePlots();
+  setMsg("Day 1, Spring. Plant a seed!");
+}
+
+function plotAt(x, y) {
+  for (const p of G.plots) {
+    if (x >= p.x && x <= p.x + PLOT_W && y >= p.y && y <= p.y + PLOT_H) return p;
+  }
+  return null;
+}
+function matureCount() { return G.plots.filter(p => p.crop && p.progress >= 1).length; }
+function sproutCount() { return G.plots.filter(p => p.crop && p.progress < 1).length; }
+
+function buySeed(key) {
+  const c = CROPS[key];
+  if (G.coins < c.cost) { setMsg("Not enough coins for " + c.name + " seed!"); return; }
+  G.coins -= c.cost; G.seeds[key]++; G.tool = "seed-" + key;
+  setMsg("Bought 1 " + c.name + " seed (" + c.cost + " coins).");
+}
+function plant(p) {
+  if (!p || p.crop) return;
+  const key = G.tool.slice(5);
+  if (G.seeds[key] <= 0) { setMsg("No " + CROPS[key].name + " seeds left — buy more!"); return; }
+  G.seeds[key]--; p.crop = key; p.progress = 0; p.watered = false; p.waterT = 0;
+  G.planted++; setMsg("Planted " + CROPS[key].name + ". Water it!");
+}
+function water(p) {
+  if (!p || !p.crop || p.progress >= 1) return;
+  if (p.watered) return;
+  p.watered = true; p.waterT = 10; G.wateredCount++;
+  setMsg("Watered! It grows twice as fast.");
+}
+function harvest(p) {
+  if (!p || !p.crop || p.progress < 1) return;
+  const c = CROPS[p.crop];
+  G.coins += c.sell; G.harvest++; G.harvested[p.crop]++;
+  setMsg("Harvested " + c.name + " + " + c.sell + " coins!");
+  p.crop = null; p.progress = 0; p.watered = false; p.waterT = 0;
+  if (G.harvest >= 12 || G.coins >= 120) {
+    G.screen = "win";
+    if (G.coins > G.best) { G.best = G.coins; try { localStorage.setItem("bloomvale_best", String(G.best)); } catch (e) {} }
+  }
+}
+function nextDay() {
+  G.day++; G.dayT = 0;
+  setMsg("Day " + G.day + ", " + season().name + ". Keep growing!");
+}
+
+// Panel button rects (shared by click handling + debug)
+function seedBtnRect(i) { return { x: 812, y: 178 + i * 62, w: 200, h: 52 }; }
+function buyBtnRect(i) { return { x: 1020, y: 178 + i * 62, w: 64, h: 52 }; }
+function canRect() { return { x: 812, y: 438, w: 200, h: 64 }; }
+function basketRect() { return { x: 1024, y: 438, w: 200, h: 64 }; }
+
+function clickAt(x, y) {
+  if (G.screen === "title") { reset(); return; }
+  if (G.screen === "win") { reset(); return; }
+  // seed buttons + buy buttons
+  for (let i = 0; i < 4; i++) {
+    const r = seedBtnRect(i);
+    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+      G.tool = "seed-" + CROP_KEYS[i]; setMsg(CROPS[CROP_KEYS[i]].name + " seed in hand."); return;
+    }
+    const b = buyBtnRect(i);
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { buySeed(CROP_KEYS[i]); return; }
+  }
+  const cr = canRect();
+  if (x >= cr.x && x <= cr.x + cr.w && y >= cr.y && y <= cr.y + cr.h) {
+    G.tool = "water"; setMsg("Watering can in hand!"); return;
+  }
+  const br = basketRect();
+  if (x >= br.x && x <= br.x + br.w && y >= br.y && y <= br.y + br.h) {
+    G.tool = "harvest"; setMsg("Harvest basket in hand!"); return;
+  }
+  const p = plotAt(x, y);
+  if (!p) return;
+  if (G.tool === "water") water(p);
+  else if (G.tool === "harvest") harvest(p);
+  else plant(p);
+}
+
+canvas.addEventListener("mousedown", function (e) {
+  const r = canvas.getBoundingClientRect();
+  clickAt(e.clientX - r.left, e.clientY - r.top);
+});
+canvas.addEventListener("mousemove", function (e) {
+  const r = canvas.getBoundingClientRect();
+  G.mouse.x = e.clientX - r.left; G.mouse.y = e.clientY - r.top;
+});
+window.addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { if (G.screen !== "playing") reset(); }
+  else if (e.key === "r" || e.key === "R") { reset(); }
+  else if (G.screen !== "playing") return;
+  else if (e.key === "1") G.tool = "seed-carrot";
+  else if (e.key === "2") G.tool = "seed-tomato";
+  else if (e.key === "3") G.tool = "seed-pumpkin";
+  else if (e.key === "4") G.tool = "seed-sunflower";
+  else if (e.key === "w" || e.key === "W") G.tool = "water";
+  else if (e.key === "h" || e.key === "H") G.tool = "harvest";
+  else if (e.key === " ") { nextDay(); e.preventDefault(); }
+});
+
+let last = 0;
+function frame(ts) {
+  const dt = Math.min(0.1, last ? (ts - last) / 1000 : 0.016);
+  last = ts;
+  if (G.screen === "playing") {
+    G.time += dt; G.dayT += dt; if (G.msgT > 0) G.msgT -= dt;
+    if (G.dayT >= DAY_LEN) nextDay();
+    const mult = season().mult;
+    for (const p of G.plots) {
+      if (p.crop && p.progress < 1) {
+        const c = CROPS[p.crop];
+        let rate = mult / c.grow;
+        if (p.watered) rate *= 2;
+        p.progress = Math.min(1, p.progress + rate * dt);
+        if (p.watered) { p.waterT -= dt; if (p.waterT <= 0) p.watered = false; }
+      }
+    }
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function rr(x, y, w, h, fill) {
+  ctx.fillStyle = fill; ctx.fillRect(x, y, w, h);
+}
+function text(s, x, y, font, color, align) {
+  ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align || "left";
+  ctx.textBaseline = "middle"; ctx.fillText(s, x, y);
+}
+function circle(x, y, r, fill) {
+  ctx.fillStyle = fill; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+}
+function poly(pts, fill) {
+  ctx.fillStyle = fill; ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawCrop(p) {
+  const c = CROPS[p.crop];
+  const cx = p.x + PLOT_W / 2, base = p.y + PLOT_H - 18;
+  const stage = Math.min(c.stages - 1, Math.floor(p.progress * c.stages));
+  const s = stage + 1; // 1..stages
+  // leaves
+  poly([[cx - 4, base], [cx - 22, base - 18 - s * 8], [cx + 2, base - 10]], c.leaf);
+  poly([[cx + 4, base], [cx + 22, base - 18 - s * 8], [cx - 2, base - 10]], c.leaf);
+  poly([[cx, base], [cx - 8, base - 26 - s * 6], [cx + 8, base - 26 - s * 6]], c.leaf);
+  if (p.crop === "sunflower") {
+    const fy = base - 44 - s * 6;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4;
+      circle(cx + Math.cos(a) * 16, fy + Math.sin(a) * 16, 7, c.fruit);
+    }
+    circle(cx, fy, 12, "#7a4a12");
+    if (s >= 3) circle(cx, fy, 5, "#ffd21f");
+  } else if (p.crop === "carrot") {
+    if (s >= 2) poly([[cx - 10, base - 6], [cx + 10, base - 6], [cx, base + 16]], c.fruit);
+    if (s >= 3) circle(cx - 6, base - 2, 3, "#ff9e57");
+  } else if (p.crop === "tomato") {
+    if (s >= 3) { circle(cx - 9, base - 22, 8, c.fruit); circle(cx + 9, base - 28, 8, c.fruit); }
+    if (s >= 4) circle(cx, base - 16, 9, c.fruit);
+  } else if (p.crop === "pumpkin") {
+    if (s >= 3) circle(cx, base - 8, 11, c.fruit);
+    if (s >= 4) circle(cx, base - 8, 15, c.fruit);
+  }
+  if (p.progress >= 1) {
+    // ripe glow ring
+    ctx.strokeStyle = "#ffe95e"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cx, base - 10, 34, 0, Math.PI * 2); ctx.stroke();
+    text("READY!", cx, p.y + 16, "bold 13px monospace", "#fff200", "center");
+  } else {
+    // growth bar
+    rr(p.x + 10, p.y + PLOT_H - 8, PLOT_W - 20, 5, "#00000055");
+    rr(p.x + 10, p.y + PLOT_H - 8, (PLOT_W - 20) * p.progress, 5, "#7ed957");
+  }
+}
+
+function drawCan(x, y, scale) {
+  // watering can, drawn at the mouse when the can is in hand
+  ctx.fillStyle = "#3b82c4";
+  ctx.fillRect(x, y, 34 * scale, 22 * scale);
+  poly([[x + 34 * scale, y + 4 * scale], [x + 52 * scale, y - 8 * scale], [x + 52 * scale, y + 2 * scale], [x + 34 * scale, y + 12 * scale]], "#2f6aa8");
+  ctx.fillStyle = "#2f6aa8";
+  ctx.fillRect(x - 8 * scale, y - 6 * scale, 10 * scale, 16 * scale);
+  circle(x + 52 * scale, y - 8 * scale, 4 * scale, "#7fc4e8");
+}
+
+function draw() {
+  // sky + grass
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#8fd3f4"); sky.addColorStop(0.5, "#cfeeb0"); sky.addColorStop(1, "#7ec850");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  rr(0, 84, W, H - 84, "#6db33f");
+
+  // HUD bar
+  rr(0, 0, W, 64, "#2e5d23");
+  text("BLOOMVALE", 24, 24, "bold 26px monospace", "#ffe95e");
+  text("Garden Days", 24, 48, "14px monospace", "#cfeeb0");
+  text("Day " + G.day, 300, 32, "bold 22px monospace", "#ffffff");
+  const sn = season();
+  text(sn.name + "  (day " + dayInSeason() + "/3)", 420, 32, "bold 22px monospace", sn.color);
+  text("Coins: " + G.coins, 700, 32, "bold 22px monospace", "#ffd21f");
+  text("Harvest: " + G.harvest + " / 12", 900, 32, "bold 22px monospace", "#ffffff");
+  text("Best: " + G.best, 1130, 32, "18px monospace", "#cfeeb0");
+
+  // season calendar strip
+  text("SEASON CALENDAR", 812, 84, "bold 13px monospace", "#ffffff");
+  for (let i = 0; i < 4; i++) {
+    const x = 812 + i * 68;
+    rr(x, 94, 62, 26, i === seasonIdx() ? SEASONS[i].color : "#00000044");
+    text(SEASONS[i].name.slice(0, 3), x + 31, 107, "bold 12px monospace", i === seasonIdx() ? "#1d2b1a" : "#ffffff", "center");
+  }
+  // 12 day dots
+  for (let d = 0; d < 12; d++) {
+    circle(826 + d * 22, 134, d === G.day - 1 ? 7 : 5, d === G.day - 1 ? "#fff200" : (d < G.day - 1 ? "#7ed957" : "#ffffff88"));
+  }
+
+  // garden beds
+  text("GARDEN BEDS  —  click a plot to plant / water / harvest", 56, 92, "bold 14px monospace", "#ffffff");
+  for (const p of G.plots) {
+    rr(p.x, p.y, PLOT_W, PLOT_H, p.watered ? "#5a3a1e" : "#7a4a21");
+    rr(p.x, p.y, PLOT_W, 8, "#8a5a2e");
+    // soil rows
+    rr(p.x + 8, p.y + 30, PLOT_W - 16, 3, "#00000022");
+    rr(p.x + 8, p.y + 62, PLOT_W - 16, 3, "#00000022");
+    if (p.crop) drawCrop(p);
+    else text("empty", p.x + PLOT_W / 2, p.y + PLOT_H / 2, "13px monospace", "#ffffff88", "center");
+    if (p.watered && p.crop) {
+      circle(p.x + 16, p.y + 20, 3, "#7fc4e8");
+      circle(p.x + 30, p.y + 14, 3, "#7fc4e8");
+      circle(p.x + 44, p.y + 22, 3, "#7fc4e8");
+    }
+  }
+
+  // right panel: seeds
+  rr(796, 158, 440, 268, "#00000055");
+  text("SEEDS  (click to pick up, + to buy)", 812, 172, "bold 13px monospace", "#ffffff");
+  for (let i = 0; i < 4; i++) {
+    const key = CROP_KEYS[i], c = CROPS[key];
+    const r = seedBtnRect(i);
+    const sel = G.tool === "seed-" + key;
+    rr(r.x, r.y, r.w, r.h, sel ? "#ffe95e" : "#4a4a4a");
+    circle(r.x + 22, r.y + 26, 12, c.fruit);
+    text(c.name + "  x" + G.seeds[key], r.x + 44, r.y + 20, "bold 15px monospace", sel ? "#1d2b1a" : "#ffffff");
+    text(c.cost + "c \u2192 " + c.sell + "c \u00b7 " + c.stages + " stages", r.x + 44, r.y + 40, "12px monospace", sel ? "#1d2b1a" : "#cfeeb0");
+    const b = buyBtnRect(i);
+    rr(b.x, b.y, b.w, b.h, "#2e7d32");
+    text("+ " + c.cost + "c", b.x + 32, b.y + 26, "bold 13px monospace", "#ffffff", "center");
+  }
+  // tools: watering can + harvest basket
+  text("TOOLS", 812, 432, "bold 13px monospace", "#ffffff");
+  const cr = canRect();
+  rr(cr.x, cr.y, cr.w, cr.h, G.tool === "water" ? "#ffe95e" : "#4a4a4a");
+  drawCan(cr.x + 16, cr.y + 24, 1.0);
+  text("Water can [W]", cr.x + 78, cr.y + 20, "bold 13px monospace", G.tool === "water" ? "#1d2b1a" : "#ffffff");
+  text(G.tool === "water" ? "IN HAND" : "click to hold", cr.x + 78, cr.y + 44, "12px monospace", G.tool === "water" ? "#1d2b1a" : "#cfeeb0");
+  const br = basketRect();
+  rr(br.x, br.y, br.w, br.h, G.tool === "harvest" ? "#ffe95e" : "#4a4a4a");
+  poly([[br.x + 18, br.y + 22], [br.x + 42, br.y + 22], [br.x + 36, br.y + 48], [br.x + 24, br.y + 48]], "#b5651d");
+  circle(br.x + 30, br.y + 16, 7, "#e23b2e");
+  circle(br.x + 42, br.y + 14, 6, "#ff8c1a");
+  text("Harvest [H]", br.x + 66, br.y + 20, "bold 13px monospace", G.tool === "harvest" ? "#1d2b1a" : "#ffffff");
+  text(G.tool === "harvest" ? "IN HAND" : "click to hold", br.x + 66, br.y + 44, "12px monospace", G.tool === "harvest" ? "#1d2b1a" : "#cfeeb0");
+
+  // inventory
+  rr(796, 514, 440, 112, "#00000055");
+  text("INVENTORY", 812, 532, "bold 13px monospace", "#ffffff");
+  for (let i = 0; i < 4; i++) {
+    const key = CROP_KEYS[i], y = 556 + i * 20;
+    circle(822, y, 8, CROPS[key].fruit);
+    text(CROPS[key].name + "  seeds x" + G.seeds[key] + "   harvested x" + G.harvested[key], 836, y, "13px monospace", "#ffffff");
+  }
+  // message + help
+  rr(56, 580, 680, 88, "#00000055");
+  text("Tips: 1-4 seeds · W water · H harvest · Space next day · R restart", 72, 600, "13px monospace", "#ffffff");
+  text(G.msg, 72, 630, "bold 15px monospace", "#ffe95e");
+  text("Goal: harvest 12 crops or reach 120 coins. Watered crops grow 2x faster.", 72, 654, "13px monospace", "#cfeeb0");
+  // watering can follows the mouse when in hand
+  if (G.screen === "playing" && G.tool === "water") drawCan(G.mouse.x - 10, G.mouse.y - 10, 1.0);
+
+  if (G.screen === "title") {
+    rr(320, 170, 640, 330, "#1d2b1a");
+    ctx.strokeStyle = "#ffe95e"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(320, 170); ctx.lineTo(960, 170); ctx.lineTo(960, 500); ctx.lineTo(320, 500); ctx.closePath(); ctx.stroke();
+    text("BLOOMVALE", 640, 240, "bold 64px monospace", "#ffe95e", "center");
+    text("Garden Days", 640, 300, "bold 28px monospace", "#ffffff", "center");
+    text("Plant seeds, water them, harvest the garden!", 640, 350, "20px monospace", "#cfeeb0", "center");
+    text("Click or press Enter to start", 640, 410, "bold 20px monospace", "#ffffff", "center");
+    text("1-4 seeds · W watering can · H harvest · Space next day", 640, 450, "16px monospace", "#cfeeb0", "center");
+  }
+  if (G.screen === "win") {
+    rr(320, 200, 640, 220, "#1d2b1a");
+    ctx.strokeStyle = "#ffe95e"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(320, 200); ctx.lineTo(960, 200); ctx.lineTo(960, 420); ctx.lineTo(320, 420); ctx.closePath(); ctx.stroke();
+    text("BOUNTIFUL HARVEST!", 640, 280, "bold 48px monospace", "#ffe95e", "center");
+    text("Day " + G.day + " · " + G.harvest + " crops harvested · " + G.coins + " coins", 640, 340, "bold 22px monospace", "#ffffff", "center");
+    text("Click or press R to play again", 640, 390, "20px monospace", "#cfeeb0", "center");
+  }
+}
+
+window.BLOOMVALE = {
+  get state() {
+    return { screen: G.screen, coins: G.coins, day: G.day, season: season().name,
+      harvest: G.harvest, planted: G.planted, mature: matureCount(),
+      sprouts: sproutCount(), time: G.time, tool: G.tool,
+      seeds: G.seeds.carrot + G.seeds.tomato + G.seeds.pumpkin + G.seeds.sunflower };
+  },
+  get debug() {
+    return { plots: G.plots, coins: G.coins, seeds: G.seeds,
+      tool: G.tool, day: G.day, mouse: G.mouse };
+  },
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
